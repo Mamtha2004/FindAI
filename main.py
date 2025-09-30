@@ -121,7 +121,7 @@ Respond with JSON in this exact format:
             has_questions=False
         )
 
-    model = genai.GenerativeModel('gemini-1.5-flash')
+    model = genai.GenerativeModel('gemini-2.0-flash')
     
     messages_context = "\n".join([f"{msg['role']}: {msg['content']}" for msg in previous_messages[-6:]])
     full_prompt = f"{system_prompt}\n\nConversation history:\n{messages_context}\n\nUser: {user_message}"

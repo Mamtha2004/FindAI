@@ -545,8 +545,8 @@
                     const chatItem = document.createElement('div');
                     chatItem.className = `chat-item ${chat.id === currentChatId ? 'active' : ''}`;
                     chatItem.innerHTML = `
-                        <div class="chat-title">${chat.title}</div>
-                        <button class="delete-btn" onclick="deleteChat('${chat.id}', event)">🗑️</button>
+                        <div class="chat-title">${escapeHtml(chat.title)}</div>
+                        <button class="delete-btn" onclick="deleteChat('${escapeHtml(chat.id)}', event)">🗑️</button>
                     `;
                     chatItem.onclick = () => selectChat(chat.id);
                     chatList.appendChild(chatItem);
@@ -615,6 +615,12 @@
             }
         }
 
+        function escapeHtml(text) {
+            const div = document.createElement('div');
+            div.textContent = text;
+            return div.innerHTML;
+        }
+
         function formatMessage(message) {
             const isUser = message.role === 'user';
             let html = `
@@ -623,7 +629,7 @@
                         ${isUser ? '👤' : '🤖'}
                     </div>
                     <div class="message-content">
-                        ${message.content}
+                        ${escapeHtml(message.content)}
             `;
 
             if (!isUser && message.metadata) {
@@ -631,7 +637,7 @@
                     html += `
                         <div class="notes-section">
                             <h3>📝 Study Notes</h3>
-                            <ul>${message.metadata.notes.map(note => `<li>${note}</li>`).join('')}</ul>
+                            <ul>${message.metadata.notes.map(note => `<li>${escapeHtml(note)}</li>`).join('')}</ul>
                         </div>
                     `;
                 }
@@ -642,9 +648,9 @@
                             <h3>❓ Practice Questions</h3>
                             ${message.metadata.questions.map((q, i) => `
                                 <div class="question-item">
-                                    <div class="question-text">${i + 1}. ${q.question}</div>
+                                    <div class="question-text">${i + 1}. ${escapeHtml(q.question)}</div>
                                     ${q.type === 'mcq' && q.options ? q.options.map(opt => 
-                                        `<div class="option">${opt}</div>`
+                                        `<div class="option">${escapeHtml(opt)}</div>`
                                     ).join('') : ''}
                                     ${q.type === 'short' ? '<input type="text" placeholder="Your answer..." style="width: 100%; padding: 8px; background: #40414f; border: 1px solid #565869; border-radius: 6px; color: white;">' : ''}
                                     ${q.type === 'true_false' ? '<div class="option">True</div><div class="option">False</div>' : ''}

@@ -3,14 +3,19 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
-from typing import List, Optional
-from motor.motor_asyncio import AsyncIOMotorClient
-import google.generativeai as genai
+from typing import List, Optional, Dict
 from datetime import datetime
-from bson import ObjectId
 import os
 from dotenv import load_dotenv
 import json
+import uuid
+
+try:
+    import google.generativeai as genai
+    GENAI_AVAILABLE = True
+except ImportError:
+    GENAI_AVAILABLE = False
+    print("Warning: google-generativeai not properly installed")
 
 load_dotenv()
 
@@ -24,15 +29,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-MONGODB_URL = os.getenv("MONGODB_URL", "mongodb://localhost:27017")
-GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
-genai.configure(api_key=GEMINI_API_KEY)
+GOOGLE_API_KEY = os.getenv("GOOGLE_API_KEY", "")
 
-db_client = AsyncIOMotorClient(MONGODB_URL)
-db = db_client.findai
-chats_collection = db.chats
-messages_collection = db.messages
-files_collection = db.files
+if not GOOGLE_API_KEY:
+    raise ValueError("GOOGLE_API_KEY environment variable is required")
+
+if GENAI_AVAILABLE:
+    genai.configure(api_key=GOOGLE_API_KEY)
+
+# In-memory storage
+memory_chats: Dict[str, dict] = {}
+memory_messages: Dict[str, dict] = {}
+memory_files: Dict[str, dict] = {}
 
 class ChatCreate(BaseModel):
     title: str
@@ -44,8 +52,8 @@ class Chat(BaseModel):
     title: str
     curriculum: str
     language: str
-    created_at: datetime
-    updated_at: datetime
+    created_at: str
+    updated_at: str
 
 class MessageCreate(BaseModel):
     content: str
@@ -57,7 +65,7 @@ class Message(BaseModel):
     role: str
     content: str
     metadata: Optional[dict] = None
-    created_at: datetime
+    created_at: str
 
 class Question(BaseModel):
     type: str
@@ -72,15 +80,6 @@ class AIResponse(BaseModel):
     has_questions: bool = False
     questions: Optional[List[Question]] = None
     follow_up_actions: Optional[List[str]] = None
-
-def serialize_doc(doc):
-    if doc:
-        doc["id"] = str(doc.pop("_id"))
-        if "created_at" in doc:
-            doc["created_at"] = doc["created_at"].isoformat()
-        if "updated_at" in doc:
-            doc["updated_at"] = doc["updated_at"].isoformat()
-    return doc
 
 async def generate_ai_response(user_message: str, curriculum: str, language: str, 
                                file_context: str = "", previous_messages: List = []):
@@ -115,25 +114,33 @@ Respond with JSON in this exact format:
   "follow_up_actions": ["Generate practice quiz", "Download notes"] (optional)
 }}"""
 
+    if not GENAI_AVAILABLE:
+        return AIResponse(
+            content="I'm here to help! Please tell me what topic you'd like to study or what questions you have.",
+            has_notes=False,
+            has_questions=False
+        )
+
     model = genai.GenerativeModel('gemini-1.5-flash')
     
     messages_context = "\n".join([f"{msg['role']}: {msg['content']}" for msg in previous_messages[-6:]])
     full_prompt = f"{system_prompt}\n\nConversation history:\n{messages_context}\n\nUser: {user_message}"
     
-    response = model.generate_content(full_prompt)
-    response_text = response.text
-    
-    if response_text.startswith("```json"):
-        response_text = response_text[7:]
-    if response_text.endswith("```"):
-        response_text = response_text[:-3]
-    response_text = response_text.strip()
-    
     try:
+        response = model.generate_content(full_prompt)
+        response_text = response.text
+        
+        if response_text.startswith("```json"):
+            response_text = response_text[7:]
+        if response_text.endswith("```"):
+            response_text = response_text[:-3]
+        response_text = response_text.strip()
+        
         ai_data = json.loads(response_text)
         return AIResponse(**ai_data)
-    except:
-        return AIResponse(content=response_text)
+    except Exception as e:
+        print(f"Error generating AI response: {e}")
+        return AIResponse(content="I'm here to help with your studies! What would you like to learn about?")
 
 @app.get("/")
 async def read_root():
@@ -141,72 +148,81 @@ async def read_root():
 
 @app.get("/api/chats")
 async def get_chats():
-    chats = []
-    async for chat in chats_collection.find().sort("updated_at", -1):
-        chats.append(serialize_doc(chat))
+    chats = sorted(memory_chats.values(), key=lambda x: x['updated_at'], reverse=True)
     return chats
 
 @app.post("/api/chats")
 async def create_chat(chat: ChatCreate):
-    now = datetime.utcnow()
+    chat_id = str(uuid.uuid4())
+    now = datetime.utcnow().isoformat()
     chat_doc = {
+        "id": chat_id,
         "title": chat.title,
         "curriculum": chat.curriculum,
         "language": chat.language,
         "created_at": now,
         "updated_at": now
     }
-    result = await chats_collection.insert_one(chat_doc)
-    chat_doc["_id"] = result.inserted_id
-    return serialize_doc(chat_doc)
+    memory_chats[chat_id] = chat_doc
+    return chat_doc
 
 @app.get("/api/chats/{chat_id}")
 async def get_chat(chat_id: str):
-    chat = await chats_collection.find_one({"_id": ObjectId(chat_id)})
+    chat = memory_chats.get(chat_id)
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
-    return serialize_doc(chat)
+    return chat
 
 @app.delete("/api/chats/{chat_id}")
 async def delete_chat(chat_id: str):
-    await messages_collection.delete_many({"chat_id": chat_id})
-    await files_collection.delete_many({"chat_id": chat_id})
-    result = await chats_collection.delete_one({"_id": ObjectId(chat_id)})
-    if result.deleted_count == 0:
+    if chat_id not in memory_chats:
         raise HTTPException(status_code=404, detail="Chat not found")
+    
+    # Delete related messages and files
+    to_delete_msgs = [k for k, v in memory_messages.items() if v['chat_id'] == chat_id]
+    for k in to_delete_msgs:
+        del memory_messages[k]
+    
+    to_delete_files = [k for k, v in memory_files.items() if v['chat_id'] == chat_id]
+    for k in to_delete_files:
+        del memory_files[k]
+    
+    del memory_chats[chat_id]
     return {"message": "Chat deleted successfully"}
 
 @app.get("/api/chats/{chat_id}/messages")
 async def get_messages(chat_id: str):
-    messages = []
-    async for message in messages_collection.find({"chat_id": chat_id}).sort("created_at", 1):
-        messages.append(serialize_doc(message))
+    messages = [v for v in memory_messages.values() if v['chat_id'] == chat_id]
+    messages.sort(key=lambda x: x['created_at'])
     return messages
 
 @app.post("/api/chats/{chat_id}/messages")
 async def send_message(chat_id: str, message: MessageCreate):
-    chat = await chats_collection.find_one({"_id": ObjectId(chat_id)})
+    chat = memory_chats.get(chat_id)
     if not chat:
         raise HTTPException(status_code=404, detail="Chat not found")
     
+    user_msg_id = str(uuid.uuid4())
     user_message_doc = {
+        "id": user_msg_id,
         "chat_id": chat_id,
         "role": message.role,
         "content": message.content,
         "metadata": None,
-        "created_at": datetime.utcnow()
+        "created_at": datetime.utcnow().isoformat()
     }
-    user_result = await messages_collection.insert_one(user_message_doc)
-    user_message_doc["_id"] = user_result.inserted_id
+    memory_messages[user_msg_id] = user_message_doc
     
     if message.role == "user":
-        previous_messages = []
-        async for msg in messages_collection.find({"chat_id": chat_id}).sort("created_at", 1).limit(6):
-            previous_messages.append({"role": msg["role"], "content": msg["content"]})
+        previous_messages = [
+            {"role": v["role"], "content": v["content"]} 
+            for v in sorted(memory_messages.values(), key=lambda x: x['created_at'])
+            if v['chat_id'] == chat_id
+        ][-6:]
         
         file_context = ""
-        async for file in files_collection.find({"chat_id": chat_id}):
-            if file.get("extracted_text"):
+        for file in memory_files.values():
+            if file['chat_id'] == chat_id and file.get('extracted_text'):
                 file_context += f"{file['original_name']}: {file['extracted_text']}\n\n"
         
         ai_response = await generate_ai_response(
@@ -217,7 +233,9 @@ async def send_message(chat_id: str, message: MessageCreate):
             previous_messages
         )
         
+        ai_msg_id = str(uuid.uuid4())
         ai_message_doc = {
+            "id": ai_msg_id,
             "chat_id": chat_id,
             "role": "assistant",
             "content": ai_response.content,
@@ -228,22 +246,18 @@ async def send_message(chat_id: str, message: MessageCreate):
                 "questions": [q.dict() for q in ai_response.questions] if ai_response.questions else None,
                 "follow_up_actions": ai_response.follow_up_actions
             },
-            "created_at": datetime.utcnow()
+            "created_at": datetime.utcnow().isoformat()
         }
-        ai_result = await messages_collection.insert_one(ai_message_doc)
-        ai_message_doc["_id"] = ai_result.inserted_id
+        memory_messages[ai_msg_id] = ai_message_doc
         
-        await chats_collection.update_one(
-            {"_id": ObjectId(chat_id)},
-            {"$set": {"updated_at": datetime.utcnow()}}
-        )
+        memory_chats[chat_id]["updated_at"] = datetime.utcnow().isoformat()
         
         return {
-            "user_message": serialize_doc(user_message_doc),
-            "ai_message": serialize_doc(ai_message_doc)
+            "user_message": user_message_doc,
+            "ai_message": ai_message_doc
         }
     
-    return {"message": serialize_doc(user_message_doc)}
+    return {"message": user_message_doc}
 
 @app.post("/api/chats/{chat_id}/upload")
 async def upload_files(chat_id: str, files: List[UploadFile] = File(...)):
@@ -254,27 +268,42 @@ async def upload_files(chat_id: str, files: List[UploadFile] = File(...)):
         extracted_text = ""
         
         if file.content_type == "text/plain":
-            extracted_text = content.decode('utf-8')
+            try:
+                extracted_text = content.decode('utf-8')
+            except:
+                extracted_text = "Unable to decode file content"
         else:
             extracted_text = "File uploaded but text extraction not available for this type. Please describe the content."
         
+        file_id = str(uuid.uuid4())
         file_doc = {
+            "id": file_id,
             "chat_id": chat_id,
             "filename": file.filename,
             "original_name": file.filename,
-            "mime_type": file.content_type,
+            "mime_type": file.content_type or "application/octet-stream",
             "size": str(len(content)),
-            "extracted_text": extracted_text,
-            "uploaded_at": datetime.utcnow()
+            "extracted_text": extracted_text[:5000],  # Limit to 5000 chars
+            "uploaded_at": datetime.utcnow().isoformat()
         }
-        result = await files_collection.insert_one(file_doc)
-        file_doc["_id"] = result.inserted_id
-        uploaded_files.append(serialize_doc(file_doc))
+        memory_files[file_id] = file_doc
+        uploaded_files.append(file_doc)
     
     return {"message": "Files uploaded successfully", "files": uploaded_files}
+
+@app.get("/api/chats/{chat_id}/files")
+async def get_files(chat_id: str):
+    files = [v for v in memory_files.values() if v['chat_id'] == chat_id]
+    files.sort(key=lambda x: x['uploaded_at'], reverse=True)
+    return files
 
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 if __name__ == "__main__":
     import uvicorn
+    print("=" * 50)
+    print("Starting Find AI - Educational Chatbot")
+    print("Using in-memory storage (data will be lost on restart)")
+    print(f"Gemini API: {'✓ Configured' if GENAI_AVAILABLE else '✗ Not available'}")
+    print("=" * 50)
     uvicorn.run(app, host="0.0.0.0", port=5000)
